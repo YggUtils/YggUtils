@@ -1,5 +1,7 @@
 package dev.yggutils;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.yaml.snakeyaml.DumperOptions;
 import org.yaml.snakeyaml.Yaml;
 
@@ -7,17 +9,25 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.net.URL;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.jar.JarFile;
 
 public class YggUtils {
 
@@ -25,6 +35,8 @@ public class YggUtils {
 
     private static final String META_DIR = "meta";
     private static final String AUTHLIB_PATH = META_DIR + "/authlibinjector.jar";
+    private static final String AUTHLIB_VERSION_PATH =
+            META_DIR + "/authlibinjector.version";
 
     private static final String DEFAULT_AUTHSERVER =
             "https://auth.example.com";
@@ -34,8 +46,14 @@ public class YggUtils {
 
     private static final boolean DEFAULT_AUTO_RESTART = false;
 
-    private static final String AUTHLIB_URL =
-            "https://github.com/yushijinhun/authlib-injector/releases/download/v1.2.8/authlib-injector-1.2.8.jar";
+    private static final URI AUTHLIB_RELEASES_API = URI.create(
+            "https://api.github.com/repos/yushijinhun/authlib-injector/releases/latest"
+    );
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(10))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build();
 
     private static volatile Process runningProcess;
 
@@ -352,44 +370,194 @@ public class YggUtils {
         Files.createDirectories(Path.of(META_DIR));
     }
 
-    private static void downloadAuthlibIfNeeded() {
+    private static void downloadAuthlibIfNeeded() throws IOException {
+        Path jarPath = Path.of(AUTHLIB_PATH);
+        Path versionPath = Path.of(AUTHLIB_VERSION_PATH);
+        AuthlibRelease release;
 
-        File jar = new File(AUTHLIB_PATH);
+        try {
+            release = fetchLatestAuthlibRelease();
+        } catch (IOException e) {
+            if (Files.isRegularFile(jarPath) && Files.size(jarPath) > 0) {
+                println(
+                        "[YggUtils] Could not check for the latest Authlib Injector release: "
+                                + e.getMessage()
+                                + ". Using the cached JAR."
+                );
+                return;
+            }
+            throw e;
+        }
 
-        if (jar.exists() && jar.length() > 0) {
+        if (Files.isRegularFile(jarPath)
+                && Files.size(jarPath) > 0
+                && Files.isRegularFile(versionPath)
+                && Files.readString(versionPath, StandardCharsets.UTF_8)
+                        .trim()
+                        .equals(release.tag())) {
+            println(
+                    "[YggUtils] Authlib Injector "
+                            + release.tag()
+                            + " is up to date."
+            );
             return;
         }
 
-        try (
-                InputStream in =
-                        new URL(AUTHLIB_URL).openStream()
-        ) {
-
-            Files.copy(
-                    in,
-                    jar.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING
+        Path temporaryJar = Files.createTempFile(
+                Path.of(META_DIR),
+                "authlibinjector-",
+                ".jar"
+        );
+        try {
+            HttpRequest request = HttpRequest.newBuilder(release.assetUrl())
+                    .timeout(Duration.ofMinutes(2))
+                    .header("User-Agent", "YggUtils")
+                    .header("Accept", "application/octet-stream")
+                    .GET()
+                    .build();
+            HttpResponse<Path> response = HTTP_CLIENT.send(
+                    request,
+                    HttpResponse.BodyHandlers.ofFile(temporaryJar)
             );
 
-        } catch (IOException e) {
+            if (response.statusCode() != 200) {
+                throw new IOException(
+                        "Authlib Injector download returned HTTP "
+                                + response.statusCode()
+                );
+            }
+            if (Files.size(temporaryJar) == 0) {
+                throw new IOException("Authlib Injector download was empty.");
+            }
+            try (JarFile ignored = new JarFile(temporaryJar.toFile())) {
+                // Do not replace a working agent with an error page.
+            }
 
+            try {
+                Files.move(
+                        temporaryJar,
+                        jarPath,
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING
+                );
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(
+                        temporaryJar,
+                        jarPath,
+                        StandardCopyOption.REPLACE_EXISTING
+                );
+            }
+            Files.writeString(
+                    versionPath,
+                    release.tag(),
+                    StandardCharsets.UTF_8
+            );
             println(
-                    "[YggUtils] Failed to download Authlib Injector: "
-                            + e.getMessage()
+                    "[YggUtils] Downloaded Authlib Injector "
+                            + release.tag()
+                            + "."
             );
-
-            System.exit(1);
-        }
-
-        if (!jar.exists() || jar.length() == 0) {
-
-            println(
-                    "[YggUtils] Authlib Injector download failed."
-            );
-
-            System.exit(1);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Authlib Injector download was interrupted.", e);
+        } finally {
+            Files.deleteIfExists(temporaryJar);
         }
     }
+
+    private static AuthlibRelease fetchLatestAuthlibRelease()
+            throws IOException {
+        HttpRequest request = HttpRequest.newBuilder(AUTHLIB_RELEASES_API)
+                .timeout(Duration.ofSeconds(20))
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "YggUtils")
+                .GET()
+                .build();
+
+        try {
+            HttpResponse<String> response = HTTP_CLIENT.send(
+                    request,
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
+            );
+            if (response.statusCode() != 200) {
+                throw new IOException(
+                        "GitHub latest-release lookup returned HTTP "
+                                + response.statusCode()
+                );
+            }
+
+            JsonNode release = JSON.readTree(response.body());
+            String tag = release.path("tag_name").asText();
+            if (tag.isBlank()) {
+                throw new IOException("Latest release has no tag name.");
+            }
+            return new AuthlibRelease(
+                    tag,
+                    findAuthlibAssetUrl(release, tag)
+            );
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException(
+                    "Authlib Injector release lookup was interrupted.",
+                    e
+            );
+        }
+    }
+
+    static URI findAuthlibAssetUrl(JsonNode release, String tag)
+            throws IOException {
+        JsonNode assets = release.path("assets");
+        if (!assets.isArray()) {
+            throw new IOException("Latest release has no asset list.");
+        }
+
+        String version = tag.startsWith("v") ? tag.substring(1) : tag;
+        String expectedName = "authlib-injector-" + version + ".jar";
+        List<JsonNode> candidates = new ArrayList<>();
+
+        for (JsonNode asset : assets) {
+            String name = asset.path("name").asText();
+            if (name.equalsIgnoreCase(expectedName)) {
+                return assetDownloadUrl(asset);
+            }
+            String normalizedName = name.toLowerCase(Locale.ROOT);
+            if ((normalizedName.equals("authlib-injector.jar")
+                    || normalizedName.startsWith("authlib-injector-"))
+                    && normalizedName.endsWith(".jar")
+                    && !normalizedName.endsWith("-sources.jar")
+                    && !normalizedName.endsWith("-javadoc.jar")) {
+                candidates.add(asset);
+            }
+        }
+
+        if (candidates.size() == 1) {
+            return assetDownloadUrl(candidates.get(0));
+        }
+        throw new IOException(
+                candidates.isEmpty()
+                        ? "Latest release does not contain an Authlib Injector JAR."
+                        : "Latest release contains multiple Authlib Injector JARs."
+        );
+    }
+
+    private static URI assetDownloadUrl(JsonNode asset) throws IOException {
+        String downloadUrl = asset.path("browser_download_url").asText();
+        try {
+            URI uri = URI.create(downloadUrl);
+            if (!"https".equalsIgnoreCase(uri.getScheme())
+                    || !"github.com".equalsIgnoreCase(uri.getHost())) {
+                throw new IOException(
+                        "Authlib Injector asset URL is not a GitHub HTTPS URL."
+                );
+            }
+            return uri;
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Latest release contains an invalid asset URL.", e);
+        }
+    }
+
+    private record AuthlibRelease(String tag, URI assetUrl) {}
 
     private static void println(String text) {
         System.out.println(text);

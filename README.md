@@ -25,3 +25,8 @@ values. Automatic restart is disabled by default; set `autoRestart: true` to
 restart the server after a non-zero exit. A clean exit (code `0`) is never
 restarted. Existing configuration files without `autoRestart` keep the safe
 default of `false`.
+
+YggUtils checks the latest release of
+[authlib-injector](https://github.com/yushijinhun/authlib-injector) at startup
+and downloads its matching JAR when the cached version is out of date. If
+GitHub is temporarily unavailable, an already cached JAR can still be used.
