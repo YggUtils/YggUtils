@@ -9,3 +9,19 @@ YggUtils is a lightweight Java server wrapper that injects [authlib-injector](ht
 ## Documentation
 
 To check out docs, visit [yggutils.github.io](https://yggutils.github.io).
+
+## Configuration
+
+On first launch, YggUtils creates `YggUtils.yml` with the following settings:
+
+```yaml
+authserver: https://auth.example.com
+serverfile: example.jar
+autoRestart: false
+```
+
+Replace the example authentication server and JAR path with your server's
+values. Automatic restart is disabled by default; set `autoRestart: true` to
+restart the server after a non-zero exit. A clean exit (code `0`) is never
+restarted. Existing configuration files without `autoRestart` keep the safe
+default of `false`.

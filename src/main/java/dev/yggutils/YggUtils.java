@@ -3,10 +3,17 @@ package dev.yggutils;
 import org.yaml.snakeyaml.DumperOptions;
 import org.yaml.snakeyaml.Yaml;
 
-import java.io.*;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -24,6 +31,8 @@ public class YggUtils {
 
     private static final String DEFAULT_SERVERFILE =
             "example.jar";
+
+    private static final boolean DEFAULT_AUTO_RESTART = false;
 
     private static final String AUTHLIB_URL =
             "https://github.com/yushijinhun/authlib-injector/releases/download/v1.2.8/authlib-injector-1.2.8.jar";
@@ -50,11 +59,9 @@ public class YggUtils {
 
         Map<String, Object> config = loadConfig(yaml);
 
-        String authServer =
-                String.valueOf(config.get("authserver")).trim();
-
-        String serverFile =
-                String.valueOf(config.get("serverfile")).trim();
+        String authServer = requireString(config, "authserver");
+        String serverFile = requireString(config, "serverfile");
+        boolean autoRestart = isAutoRestartEnabled(config);
 
         if (DEFAULT_AUTHSERVER.equals(authServer)
                 || DEFAULT_SERVERFILE.equals(serverFile)) {
@@ -64,13 +71,7 @@ public class YggUtils {
             return;
         }
 
-        if (authServer.isEmpty() || serverFile.isEmpty()) {
-
-            println("[YggUtils] Configuration contains empty values.");
-            return;
-        }
-
-        if (!new File(serverFile).exists()) {
+        if (!Files.isRegularFile(Path.of(serverFile))) {
 
             println("[YggUtils] Server JAR not found: " + serverFile);
             return;
@@ -88,12 +89,24 @@ public class YggUtils {
             try {
                 exitCode = process.waitFor();
             } catch (InterruptedException e) {
-                exitCode = -1;
+                process.destroy();
+                Thread.currentThread().interrupt();
+                break;
+            } finally {
+                runningProcess = null;
             }
 
-            runningProcess = null;
-
             if (exitCode == 0) {
+                break;
+            }
+
+            if (!autoRestart) {
+                println(
+                        "[YggUtils] Auto-restart is disabled. "
+                                + "Set autoRestart: true in "
+                                + CONFIG_FILE
+                                + " to enable it."
+                );
                 break;
             }
 
@@ -109,7 +122,9 @@ public class YggUtils {
 
             try {
                 Thread.sleep(3000);
-            } catch (InterruptedException ignored) {
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
             }
         }
     }
@@ -137,8 +152,13 @@ public class YggUtils {
                     DEFAULT_SERVERFILE
             );
 
-            try (FileWriter writer =
-                         new FileWriter(configFile)) {
+            // Dev 1: "Should it resurrect itself?" Dev 2: "Only if asked."
+            defaults.put("autoRestart", DEFAULT_AUTO_RESTART);
+
+            try (var writer = Files.newBufferedWriter(
+                    configFile.toPath(),
+                    StandardCharsets.UTF_8
+            )) {
 
                 yaml.dump(defaults, writer);
             }
@@ -170,18 +190,50 @@ public class YggUtils {
         try (FileInputStream fis =
                      new FileInputStream(CONFIG_FILE)) {
 
-            Map<String, Object> loaded =
-                    yaml.load(fis);
-
-            if (loaded == null) {
-
-                throw new RuntimeException(
-                        "Config parsing returned null"
+            Object loaded = yaml.load(fis);
+            if (!(loaded instanceof Map<?, ?> values)) {
+                throw new IllegalArgumentException(
+                        "Configuration must be a YAML mapping."
                 );
             }
 
-            return loaded;
+            Map<String, Object> config = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : values.entrySet()) {
+                if (!(entry.getKey() instanceof String key)) {
+                    throw new IllegalArgumentException(
+                            "Configuration keys must be strings."
+                    );
+                }
+                config.put(key, entry.getValue());
+            }
+            return config;
         }
+    }
+
+    private static String requireString(
+            Map<String, Object> config,
+            String key
+    ) {
+        Object value = config.get(key);
+        if (!(value instanceof String text) || text.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Configuration value '" + key + "' must be a non-empty string."
+            );
+        }
+        return text.trim();
+    }
+
+    static boolean isAutoRestartEnabled(Map<String, Object> config) {
+        Object value = config.get("autoRestart");
+        if (value == null && !config.containsKey("autoRestart")) {
+            return DEFAULT_AUTO_RESTART;
+        }
+        if (!(value instanceof Boolean enabled)) {
+            throw new IllegalArgumentException(
+                    "Configuration value 'autoRestart' must be true or false."
+            );
+        }
+        return enabled;
     }
 
     private static void startConsoleListener() {
@@ -296,13 +348,8 @@ public class YggUtils {
         }
     }
 
-    private static void ensureMetaDir() {
-
-        File dir = new File(META_DIR);
-
-        if (!dir.exists()) {
-            dir.mkdirs();
-        }
+    private static void ensureMetaDir() throws IOException {
+        Files.createDirectories(Path.of(META_DIR));
     }
 
     private static void downloadAuthlibIfNeeded() {
