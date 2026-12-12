@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -35,6 +36,50 @@ class YggUtilsTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> YggUtils.isAutoRestartEnabled(Map.of("autoRestart", "yes"))
+        );
+    }
+
+    @Test
+    void manualLaunchIsDisabledWhenMissingFromExistingConfiguration() {
+        assertFalse(YggUtils.isManualLaunchEnabled(Map.of()));
+    }
+
+    @Test
+    void manualLaunchCanBeEnabledExplicitly() {
+        assertTrue(YggUtils.isManualLaunchEnabled(
+                Map.of("enableManualLC", true)
+        ));
+    }
+
+    @Test
+    void manualLaunchMustBeConfiguredAsABoolean() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> YggUtils.isManualLaunchEnabled(
+                        Map.of("enableManualLC", "yes")
+                )
+        );
+    }
+
+    @Test
+    void launchCommandSupportsQuotedArguments() {
+        assertEquals(
+                List.of("java", "-jar", "server files/server.jar"),
+                YggUtils.parseLaunchCommand(
+                        "java -jar \"server files/server.jar\""
+                )
+        );
+    }
+
+    @Test
+    void launchCommandMustBeCompleteAndNonEmpty() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> YggUtils.parseLaunchCommand("java -jar \"server.jar")
+        );
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> YggUtils.parseLaunchCommand("   ")
         );
     }
 

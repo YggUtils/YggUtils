@@ -45,6 +45,7 @@ public class YggUtils {
             "example.jar";
 
     private static final boolean DEFAULT_AUTO_RESTART = false;
+    private static final boolean DEFAULT_ENABLE_MANUAL_LC = false;
 
     private static final URI AUTHLIB_RELEASES_API = URI.create(
             "https://api.github.com/repos/yushijinhun/authlib-injector/releases/latest"
@@ -62,9 +63,6 @@ public class YggUtils {
 
     public static void main(String[] args) throws Exception {
 
-        ensureMetaDir();
-        downloadAuthlibIfNeeded();
-
         DumperOptions options = new DumperOptions();
         options.setDefaultFlowStyle(DumperOptions.FlowStyle.BLOCK);
         options.setPrettyFlow(true);
@@ -77,30 +75,47 @@ public class YggUtils {
 
         Map<String, Object> config = loadConfig(yaml);
 
-        String authServer = requireString(config, "authserver");
-        String serverFile = requireString(config, "serverfile");
+        boolean enableManualLC = isManualLaunchEnabled(config);
         boolean autoRestart = isAutoRestartEnabled(config);
+        List<String> launchCommand;
 
-        if (DEFAULT_AUTHSERVER.equals(authServer)
-                || DEFAULT_SERVERFILE.equals(serverFile)) {
+        if (enableManualLC) {
+            launchCommand = parseLaunchCommand(
+                    requireString(config, "launchCommand")
+            );
+        } else {
+            String authServer = requireString(config, "authserver");
+            String serverFile = requireString(config, "serverfile");
 
-            println("[YggUtils] Configuration contains default values.");
-            println("[YggUtils] Please edit " + CONFIG_FILE + ".");
-            return;
-        }
+            if (DEFAULT_AUTHSERVER.equals(authServer)
+                    || DEFAULT_SERVERFILE.equals(serverFile)) {
 
-        if (!Files.isRegularFile(Path.of(serverFile))) {
+                println("[YggUtils] Configuration contains default values.");
+                println("[YggUtils] Please edit " + CONFIG_FILE + ".");
+                return;
+            }
 
-            println("[YggUtils] Server JAR not found: " + serverFile);
-            return;
+            if (!Files.isRegularFile(Path.of(serverFile))) {
+                println("[YggUtils] Server JAR not found: " + serverFile);
+                return;
+            }
+
+            ensureMetaDir();
+            downloadAuthlibIfNeeded();
+            launchCommand = List.of(
+                    "java",
+                    "-javaagent:" + AUTHLIB_PATH + "=" + authServer,
+                    "-jar",
+                    serverFile,
+                    "nogui"
+            );
         }
 
         startConsoleListener();
 
         while (!exitRequested.get()) {
 
-            Process process =
-                    startServer(serverFile, authServer);
+            Process process = startServer(launchCommand);
 
             int exitCode;
 
@@ -169,6 +184,9 @@ public class YggUtils {
                     "serverfile",
                     DEFAULT_SERVERFILE
             );
+
+            defaults.put("enableManualLC", DEFAULT_ENABLE_MANUAL_LC);
+            defaults.put("launchCommand", "java -jar example.jar");
 
             // Dev 1: "Should it resurrect itself?" Dev 2: "Only if asked."
             defaults.put("autoRestart", DEFAULT_AUTO_RESTART);
@@ -254,6 +272,72 @@ public class YggUtils {
         return enabled;
     }
 
+    static boolean isManualLaunchEnabled(Map<String, Object> config) {
+        Object value = config.get("enableManualLC");
+        if (value == null && !config.containsKey("enableManualLC")) {
+            return DEFAULT_ENABLE_MANUAL_LC;
+        }
+        if (!(value instanceof Boolean enabled)) {
+            throw new IllegalArgumentException(
+                    "Configuration value 'enableManualLC' must be true or false."
+            );
+        }
+        return enabled;
+    }
+
+    static List<String> parseLaunchCommand(String command) {
+        List<String> arguments = new ArrayList<>();
+        StringBuilder argument = new StringBuilder();
+        char quote = 0;
+        boolean escaped = false;
+        boolean argumentStarted = false;
+
+        for (char character : command.toCharArray()) {
+            if (escaped) {
+                argument.append(character);
+                escaped = false;
+                argumentStarted = true;
+            } else if (character == '\\' && quote != '\'') {
+                escaped = true;
+                argumentStarted = true;
+            } else if (quote != 0) {
+                if (character == quote) {
+                    quote = 0;
+                } else {
+                    argument.append(character);
+                }
+                argumentStarted = true;
+            } else if (character == '"' || character == '\'') {
+                quote = character;
+                argumentStarted = true;
+            } else if (Character.isWhitespace(character)) {
+                if (argumentStarted) {
+                    arguments.add(argument.toString());
+                    argument.setLength(0);
+                    argumentStarted = false;
+                }
+            } else {
+                argument.append(character);
+                argumentStarted = true;
+            }
+        }
+
+        if (escaped || quote != 0) {
+            throw new IllegalArgumentException(
+                    "Configuration value 'launchCommand' contains an unfinished escape or quote."
+            );
+        }
+        if (argumentStarted) {
+            arguments.add(argument.toString());
+        }
+        if (arguments.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Configuration value 'launchCommand' must be a non-empty command."
+            );
+        }
+        return List.copyOf(arguments);
+    }
+
     private static void startConsoleListener() {
 
         Thread thread = new Thread(() -> {
@@ -312,18 +396,10 @@ public class YggUtils {
         thread.start();
     }
 
-    private static Process startServer(
-            String serverFile,
-            String authServer
-    ) throws IOException {
+    private static Process startServer(List<String> command)
+            throws IOException {
 
-        ProcessBuilder pb = new ProcessBuilder(
-                "java",
-                "-javaagent:" + AUTHLIB_PATH + "=" + authServer,
-                "-jar",
-                serverFile,
-                "nogui"
-        );
+        ProcessBuilder pb = new ProcessBuilder(command);
 
         pb.redirectErrorStream(true);
 
